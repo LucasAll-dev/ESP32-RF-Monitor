@@ -12,3 +12,4 @@
 *.pem
 *.key
 __pycache__/
+/main/dev_credentials.local.h

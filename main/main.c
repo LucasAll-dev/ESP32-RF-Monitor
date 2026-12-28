@@ -20,6 +20,7 @@
 #include "rf.h"
 #include "ble_monitor.h"
 #include "web.h"
+#include "network_access.h"
 #include "service.h"
 #include "settings.h"
 #include "ble_sniffer.h"
@@ -46,7 +47,7 @@ static const char *tag="rf_monitor";
 static adc_oneshot_unit_handle_t adc;
 static bool oled_ok, wifi_ok, nvs_ok, rf_ok, ble_ok;
 static unsigned rf_hits, rf_samples;
-static char admin_token[25];
+static char admin_token[65];
 static bool web_ok, input_ok;
 RTC_DATA_ATTR static uint32_t safe_boot_flag;
 static bool safe_boot;
@@ -54,6 +55,8 @@ static uint8_t boot_bios=1;
 static uint8_t interface_mode=2; /* 0 OLED, 1 web, 2 both */
 /* Protected by lock together with scan.scanning. */
 static bool scan_requested, connecting;
+static unsigned wifi_scan_success,wifi_scan_failed;
+static int64_t wifi_last_success_us;
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static struct { unsigned count; bool scanning; wifi_ap_record_t records[16]; } scan;
 static QueueHandle_t commands;
@@ -62,10 +65,95 @@ static unsigned rf_rx_count,rf_tx_count,rf_errors;
 static int gateway_result;
 static char rf_history[96]="No snapshot";
 static char discovery_result[1024]="[]";
+static char lab_report[96]="No audit yet";
+static unsigned lab_simulations;
+typedef struct { char ip[16], service[20]; unsigned port; } lab_host_t;
+static lab_host_t lab_hosts[16];
+static unsigned lab_host_count;
+static bool lab_discovering;
+static void lab_add_results(lab_host_t *hosts,unsigned *count,const char *json,bool ssdp){
+ if(!json)return;
+ cJSON *array=cJSON_Parse(json);
+ if(!cJSON_IsArray(array)){cJSON_Delete(array);return;}
+ cJSON *item=NULL;
+ cJSON_ArrayForEach(item,array){
+  const char *ip=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item,"ip"));
+  const char *service=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item,ssdp?"server":"service"));
+  cJSON *port=cJSON_GetObjectItemCaseSensitive(item,"port");
+  if(!ip || strlen(ip)>15 || !strcmp(ip,"N/A"))continue;
+  unsigned number=cJSON_IsNumber(port) && port->valuedouble>0 && port->valuedouble<=65535?(unsigned)port->valuedouble:0;
+  const char *label=service?service:(ssdp?"SSDP":"MDNS");
+  bool duplicate=false;
+  for(unsigned i=0;i<*count;i++)
+   if(!strcmp(hosts[i].ip,ip) && hosts[i].port==number && !strncmp(hosts[i].service,label,sizeof(hosts[i].service)-1))duplicate=true;
+  if(duplicate || *count>=16)continue;
+  lab_host_t *h=&hosts[(*count)++];
+  snprintf(h->ip,sizeof(h->ip),"%s",ip);
+  snprintf(h->service,sizeof(h->service),"%s",label);
+  h->port=number;
+ }
+ cJSON_Delete(array);
+}
+typedef struct { unsigned management,deauth,disassoc,pmf_capable,pmf_required; bool active; } lab_capture_t;
+static lab_capture_t lab_capture;
+static void lab_receive(void *buffer,wifi_promiscuous_pkt_type_t type){
+ if(!buffer || type!=WIFI_PKT_MGMT)return;
+ const wifi_promiscuous_pkt_t *packet=buffer;
+ size_t size=packet->rx_ctrl.sig_len;
+ if(size<24)return;
+ const uint8_t *data=packet->payload;
+ unsigned subtype=(data[0]>>4)&15;
+ unsigned capable=0,required=0;
+ if((subtype==8 || subtype==5) && size>=36){
+  size_t pos=36;
+  while(pos+2<=size){
+   unsigned id=data[pos],len=data[pos+1];pos+=2;
+   if(len>size-pos)break;
+   if(id==48 && len>=8){
+    size_t k=pos+6,end=pos+len;
+    unsigned pairs=data[k]|(data[k+1]<<8);k+=2;
+    if(pairs<=(end-k)/4){
+     k+=pairs*4;
+     if(end-k>=2){
+      unsigned suites=data[k]|(data[k+1]<<8);k+=2;
+      if(suites<=(end-k)/4){
+       k+=suites*4;
+       if(end-k>=2){capable=(data[k]>>7)&1;required=(data[k]>>6)&1;}
+      }
+     }
+    }
+   }
+   pos+=len;
+  }
+ }
+ portENTER_CRITICAL(&lock);
+ if(lab_capture.active){
+  lab_capture.management++;
+  if(subtype==12)lab_capture.deauth++;
+  if(subtype==10)lab_capture.disassoc++;
+  lab_capture.pmf_capable+=capable;lab_capture.pmf_required+=required;
+ }
+ portEXIT_CRITICAL(&lock);
+}
+static void lab_capture_stop(void){
+ esp_wifi_set_promiscuous(false);
+ portENTER_CRITICAL(&lock);lab_capture.active=false;portEXIT_CRITICAL(&lock);
+}
+static esp_err_t lab_capture_start(void){
+ wifi_promiscuous_filter_t filter={.filter_mask=WIFI_PROMIS_FILTER_MASK_MGMT};
+ esp_err_t e=esp_wifi_set_promiscuous_filter(&filter);
+ if(e!=ESP_OK)return e;
+ e=esp_wifi_set_promiscuous_rx_cb(lab_receive);if(e!=ESP_OK)return e;
+ portENTER_CRITICAL(&lock);memset(&lab_capture,0,sizeof(lab_capture));lab_capture.active=true;portEXIT_CRITICAL(&lock);
+ e=esp_wifi_set_promiscuous(true);
+ if(e!=ESP_OK){portENTER_CRITICAL(&lock);lab_capture.active=false;portEXIT_CRITICAL(&lock);}
+ return e;
+}
+
 esp_err_t service_submit(const service_command_t *c){
- if(!c || (unsigned)c->action>CMD_RF_HISTORY || !commands)return ESP_ERR_INVALID_ARG;
+ if(!c || (unsigned)c->action>CMD_LAB_DISCOVER || !commands)return ESP_ERR_INVALID_ARG;
  if((c->action==CMD_SCAN || c->action==CMD_CONNECT || c->action==CMD_MDNS ||
-     c->action==CMD_SSDP || c->action==CMD_GATEWAY) && !wifi_ok)return ESP_ERR_INVALID_STATE;
+     c->action==CMD_SSDP || c->action==CMD_GATEWAY || c->action==CMD_LAB_PORT || c->action==CMD_LAB_DISCOVER) && !wifi_ok)return ESP_ERR_INVALID_STATE;
  if((c->action==CMD_BLE_START || c->action==CMD_BLE_STOP) && safe_boot)return ESP_ERR_INVALID_STATE;
  if(c->action==CMD_RF_TEST && !rf_ok)return ESP_ERR_INVALID_STATE;
  if(c->action==CMD_CONNECT && (!c->ssid[0] || !memchr(c->ssid,0,sizeof(c->ssid)) ||
@@ -75,22 +163,30 @@ esp_err_t service_submit(const service_command_t *c){
 static void log_event(const char *event){storage_event(event);}
 /* TCP reachability of the configured gateway on port 80. A refused
    connection also proves the host replied. No subnet sweep is performed. */
-static int test_gateway(void){
+static int test_gateway_port(unsigned port){
  esp_netif_t *sta=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
  esp_netif_ip_info_t ip={0};
  if(!sta || !wifi_is_connected() || esp_netif_get_ip_info(sta,&ip)!=ESP_OK || !ip.gw.addr)return -1;
  int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(fd<0)return -2;
- struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(80),.sin_addr.s_addr=ip.gw.addr};
+ struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(port),.sin_addr.s_addr=ip.gw.addr};
  if(fcntl(fd,F_SETFL,O_NONBLOCK)<0){close(fd);return -2;}
  int rc=connect(fd,(struct sockaddr *)&a,sizeof(a));
- if(rc==0){close(fd);return 1;}
+ if(rc==0){close(fd);return 2;}
  if(errno!=EINPROGRESS){int e=errno;close(fd);return e==ECONNREFUSED?1:-2;}
  fd_set w;FD_ZERO(&w);FD_SET(fd,&w);struct timeval timeout={.tv_sec=2};
  rc=select(fd+1,NULL,&w,NULL,&timeout);
  int err=0;socklen_t len=sizeof(err);
  if(rc>0 && getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len)!=0)err=errno;
  close(fd);
- return rc==0?-3:rc<0?-2:(err==0 || err==ECONNREFUSED)?1:-2;
+ return rc==0?-3:rc<0?-2:err==0?2:err==ECONNREFUSED?1:-2;
+}
+static void lab_record(const char *kind, int result){
+ char line[96];
+ int n=snprintf(line,sizeof(line),"type=%s result=%d uptime_s=%lld\n",
+                kind,result,esp_timer_get_time()/1000000);
+ if(n<=0 || n>=sizeof(line))return;
+ portENTER_CRITICAL(&lock);memcpy(lab_report,line,n+1);portEXIT_CRITICAL(&lock);
+ storage_write(STORAGE_DIAGNOSTIC,"lab_latest",line,n);
 }
 static void service_worker(void *arg){
  service_command_t c;
@@ -140,7 +236,9 @@ static void service_worker(void *arg){
     portENTER_CRITICAL(&lock);
     if(result && strlen(result)<sizeof(discovery_result))strcpy(discovery_result,result);
     else strcpy(discovery_result,"[]");
-    portEXIT_CRITICAL(&lock);free(result);break;
+    portEXIT_CRITICAL(&lock);
+    lab_record(c.action==CMD_MDNS?"mdns":"ssdp",result?1:0);
+    free(result);break;
    }
    case CMD_STORAGE_RETRY:storage_probe();break;
    case CMD_RF_HISTORY:{
@@ -152,10 +250,35 @@ static void service_worker(void *arg){
     portEXIT_CRITICAL(&lock);break;
    }
    case CMD_GATEWAY:{
-    int result=test_gateway();
+    int result=test_gateway_port(80);
     portENTER_CRITICAL(&lock);gateway_result=result;portEXIT_CRITICAL(&lock);
-    log_event(result==1?"GATEWAY_REPLIED":"GATEWAY_TEST_FAILED");break;
+    log_event(result>0?"GATEWAY_REPLIED":"GATEWAY_TEST_FAILED");
+    lab_record("gateway_tcp80",result);break;
    }
+   case CMD_LAB_DISCOVER:{
+    portENTER_CRITICAL(&lock);lab_discovering=true;portEXIT_CRITICAL(&lock);
+    lab_host_t hosts[16]={0};unsigned count=0;
+    char *mdns=mdns_discover();
+    lab_add_results(hosts,&count,mdns,false);free(mdns);
+    char *ssdp=ssdp_discover();
+    lab_add_results(hosts,&count,ssdp,true);free(ssdp);
+    portENTER_CRITICAL(&lock);
+    memcpy(lab_hosts,hosts,sizeof(hosts));lab_host_count=count;lab_discovering=false;
+    portEXIT_CRITICAL(&lock);
+    lab_record("discovery_count",count);
+    break;
+   }
+   case CMD_LAB_PORT:{
+    const unsigned ports[]={22,80,443,1883};
+    unsigned open=0;
+    for(unsigned i=0;i<sizeof(ports)/sizeof(ports[0]);i++){
+     int result=test_gateway_port(ports[i]);
+     if(result==2)open|=1u<<i;
+    }
+    lab_record("gateway_reachability",open);
+    break;
+   }
+   case CMD_LAB_SIM:lab_record("synthetic_event",++lab_simulations);break;
    case CMD_RF_TEST:portENTER_CRITICAL(&lock);rf_send_requested=true;portEXIT_CRITICAL(&lock);break;
    case CMD_MODE:case CMD_BOOT:{
     monitor_settings_t v=settings_snapshot();
@@ -189,6 +312,8 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
    if(clear!=ESP_OK) ESP_LOGW(tag,"Clear scan list failed: %s",esp_err_to_name(clear));
   }
   portENTER_CRITICAL(&lock);
+  if(e==ESP_OK){wifi_scan_success++;wifi_last_success_us=esp_timer_get_time();}
+  else wifi_scan_failed++;
   scan.count=n; memcpy(scan.records,records,n*sizeof(records[0])); scan.scanning=false;
   portEXIT_CRITICAL(&lock);
  }
@@ -198,22 +323,14 @@ static bool init_wifi(void){
 
  if(esp_event_handler_register(WIFI_EVENT,WIFI_EVENT_SCAN_DONE,wifi_event,NULL)!=ESP_OK)return false;
  if(interface_mode==0)return true;
- if(esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK || esp_wifi_set_mode(WIFI_MODE_APSTA)!=ESP_OK) return false;
- uint8_t random_bytes[12];esp_fill_random(random_bytes,sizeof(random_bytes));
- for(unsigned i=0;i<12;i++)snprintf(admin_token+i*2,3,"%02X",random_bytes[i]);
- uint8_t mac[6]; if(esp_read_mac(mac,ESP_MAC_WIFI_SOFTAP)!=ESP_OK)return false;
- wifi_config_t ap={0};
- snprintf((char *)ap.ap.ssid,sizeof(ap.ap.ssid),"RF-MON-%02X%02X",mac[4],mac[5]);
- ap.ap.ssid_len=strlen((char *)ap.ap.ssid);
- memcpy(ap.ap.password,admin_token,24);ap.ap.authmode=WIFI_AUTH_WPA2_PSK;
- ap.ap.max_connection=2;ap.ap.channel=1;
- if(esp_wifi_set_config(WIFI_IF_AP,&ap)!=ESP_OK)return false;
+ esp_err_t e=access_point_start(admin_token,sizeof(admin_token));
+ if(e!=ESP_OK){ESP_LOGE(tag,"AP setup failed: %s",esp_err_to_name(e));return false;}
+
  return true;
 }
 static void monitor_task(void *arg){
  TickType_t last=xTaskGetTickCount(); unsigned ticks=0;
  while(1){
-  if(ticks && ticks%30==0)ble_sniffer_clear();
   if(rf_ok){
    portENTER_CRITICAL(&lock);bool send=rf_send_requested;rf_send_requested=false;portEXIT_CRITICAL(&lock);
    if(send){
@@ -241,10 +358,27 @@ static void monitor_task(void *arg){
                            .scan_time.passive=WIFI_PASSIVE_SCAN_DEFAULT_TIME};
    esp_err_t e=esp_wifi_scan_start(&cfg,false);
    if(e!=ESP_OK){
-    portENTER_CRITICAL(&lock);scan.scanning=false;portEXIT_CRITICAL(&lock);
+    portENTER_CRITICAL(&lock);scan.scanning=false;wifi_scan_failed++;portEXIT_CRITICAL(&lock);
     ESP_LOGW(tag,"Wi-Fi passive scan start failed: %s",esp_err_to_name(e));
    }
   }
+  if(ticks==5 || (ticks && ticks%30==0)){
+   portENTER_CRITICAL(&lock);
+   unsigned aps=scan.count,ok=wifi_scan_success,failed=wifi_scan_failed;
+   unsigned hits=rf_hits,samples=rf_samples,rx=rf_rx_count,tx=rf_tx_count,errors=rf_errors;
+   int64_t last_scan=wifi_last_success_us;
+   portEXIT_CRITICAL(&lock);
+   ble_sniffer_stats_t bs={0};ble_sniffer_get_stats(&bs);
+   int64_t age=last_scan?(esp_timer_get_time()-last_scan)/1000000:-1;
+   ESP_LOGI("diagnostics","wifi=%d sta=%d aps=%u scans_ok=%u scans_failed=%u age_s=%lld",
+            wifi_ok,wifi_is_connected(),aps,ok,failed,age);
+   ESP_LOGI("diagnostics","ble_running=%d devices=%u packets=%lu",
+            ble_sniffer_is_running(),bs.unique_devices,(unsigned long)bs.total_packets);
+   ESP_LOGI("diagnostics","rf=%d activity=%u/%u rx=%u tx=%u errors=%u heap=%lu min_heap=%lu",
+            rf_ok,hits,samples,rx,tx,errors,(unsigned long)esp_get_free_heap_size(),
+            (unsigned long)esp_get_minimum_free_heap_size());
+  }
+  if(ticks && ticks%30==0)ble_sniffer_clear();
   ticks++; vTaskDelayUntil(&last,pdMS_TO_TICKS(1000));
  }
 }
@@ -259,25 +393,33 @@ static bool pressed(button_t *b,int pin){
 typedef enum {
  ROOT, MONITORING, DIAGNOSTICS, SYSTEM_MENU, SETTINGS_MENU,
  WIFI_VIEW, BLE_VIEW, RF_VIEW, NETWORK_VIEW, SIGNAL_VIEW, SECURITY_VIEW,
- MEMORY_VIEW, CPU_VIEW, COMPONENT_VIEW, STORAGE_VIEW, MODE_VIEW, KEY_VIEW, NETWORK_DETAIL, DISPLAY_MENU, BOOT_VIEW, BLE_DETAIL, RF_CONFIRM, DISCOVERY_VIEW, TASK_VIEW, RECOVERY_VIEW, RF_HISTORY_VIEW,
+ MEMORY_VIEW, CPU_VIEW, COMPONENT_VIEW, STORAGE_VIEW, MODE_VIEW, KEY_VIEW, NETWORK_DETAIL, DISPLAY_MENU, BOOT_VIEW, BLE_DETAIL, RF_CONFIRM, DISCOVERY_VIEW, TASK_VIEW, RECOVERY_VIEW, RF_HISTORY_VIEW, AP_VIEW,
+ LAB_MENU, LAB_NETWORK, LAB_PORT, LAB_SERVICES, LAB_WIFI, LAB_PACKETS,
+ LAB_AP_CHECK, LAB_DEAUTH, LAB_PMF, LAB_BLE, LAB_SIM, LAB_REPORT, LAB_RESULTS,
  SCREEN_COUNT
 } screen_t;
 typedef struct { const char *label; screen_t target; } entry_t;
-static const entry_t root_menu[]={{"MONITORING",MONITORING},{"DIAGNOSTICS",DIAGNOSTICS},{"SYSTEM",SYSTEM_MENU},{"SETTINGS",SETTINGS_MENU}};
+static const entry_t root_menu[]={{"MONITORING",MONITORING},{"DIAGNOSTICS",DIAGNOSTICS},{"SYSTEM",SYSTEM_MENU},{"SETTINGS",SETTINGS_MENU},{"PENTEST LAB",LAB_MENU}};
 static const entry_t monitoring_menu[]={{"WIFI MONITOR",WIFI_VIEW},{"BLE STATUS",BLE_VIEW},{"RF STATUS",RF_VIEW}};
 static const entry_t diagnostics_menu[]={{"NETWORK INFO",NETWORK_VIEW},{"SIGNAL",SIGNAL_VIEW},{"SECURITY",SECURITY_VIEW},{"DISCOVERY",DISCOVERY_VIEW}};
 static const entry_t system_menu[]={{"MEMORY",MEMORY_VIEW},{"PROCESSOR",CPU_VIEW},{"COMPONENTS",COMPONENT_VIEW},{"TASKS",TASK_VIEW},{"STORAGE",STORAGE_VIEW},{"RECOVERY",RECOVERY_VIEW}};
-static const entry_t settings_menu[]={{"INTERFACE MODE",MODE_VIEW},{"WEB KEY",KEY_VIEW},{"DISPLAY",DISPLAY_MENU}};
+static const entry_t settings_menu[]={{"INTERFACE MODE",MODE_VIEW},{"WEB KEY",KEY_VIEW},{"ACCESS POINT",AP_VIEW},{"DISPLAY",DISPLAY_MENU}};
+static const entry_t lab_menu[]={
+ {"NETWORK DISCOVERY",LAB_NETWORK},{"PORT CHECK",LAB_PORT},{"SERVICES",LAB_SERVICES},
+ {"WIFI SECURITY",LAB_WIFI},{"PACKET METADATA",LAB_PACKETS},{"AP CHECK",LAB_AP_CHECK},
+ {"DEAUTH STATUS",LAB_DEAUTH},{"PMF STATUS",LAB_PMF},{"BLE RECON",LAB_BLE},
+ {"SIMULATION",LAB_SIM},{"AUDIT REPORT",LAB_REPORT}};
 static const entry_t display_menu[]={{"BOOT ANIMATION",BOOT_VIEW}};
 static const entry_t *menu(screen_t s,unsigned *n){
  const entry_t *m=NULL; *n=0;
  switch(s){
- case ROOT:m=root_menu;*n=4;break;
+ case ROOT:m=root_menu;*n=5;break;
  case MONITORING:m=monitoring_menu;*n=3;break;
  case DIAGNOSTICS:m=diagnostics_menu;*n=4;break;
  case SYSTEM_MENU:m=system_menu;*n=6;break;
- case SETTINGS_MENU:m=settings_menu;*n=3;break;
+ case SETTINGS_MENU:m=settings_menu;*n=4;break;
  case DISPLAY_MENU:m=display_menu;*n=1;break;
+ case LAB_MENU:m=lab_menu;*n=sizeof(lab_menu)/sizeof(lab_menu[0]);break;
  default:break;
  }
  return m;
@@ -285,12 +427,14 @@ static const entry_t *menu(screen_t s,unsigned *n){
 static const char *titles[SCREEN_COUNT]={
  "MAIN MENU","MONITORING","DIAGNOSTICS","SYSTEM","SETTINGS",
  "WIFI MONITOR","BLE STATUS","RF STATUS","NETWORK INFO","SIGNAL","SECURITY",
- "MEMORY","PROCESSOR","COMPONENTS","STORAGE","INTERFACE MODE","WEB KEY","NETWORK DETAIL","DISPLAY","BOOT ANIMATION","BLE DETAIL","RF TEST","DISCOVERY","TASKS","RECOVERY","RF HISTORY"
+ "MEMORY","PROCESSOR","COMPONENTS","STORAGE","INTERFACE MODE","WEB KEY","NETWORK DETAIL","DISPLAY","BOOT ANIMATION","BLE DETAIL","RF TEST","DISCOVERY","TASKS","RECOVERY","RF HISTORY","ACCESS POINT",
+ "PENTEST LAB","NETWORK DISCOVERY","PORT CHECK","SERVICES","WIFI SECURITY",
+ "PACKET METADATA","AP CHECK","DEAUTH STATUS","PMF STATUS","BLE RECON","SIMULATION","AUDIT REPORT","DISCOVERY RESULTS"
 };
 static void ui_task(void *arg){
  button_t sel={1,1,0},back={1,1,0},act={1,1,0};
  screen_t screen=ROOT,stack[8]; unsigned depth=0,selection[SCREEN_COUNT]={0};
- unsigned network_index=0,ble_index=0,frame=0; int filtered=0, pot_mark=0; bool initialized=false;
+ unsigned network_index=0,ble_index=0,lab_index=0,frame=0; int filtered=0, pot_mark=0; bool initialized=false;
  bool show_key=false; uint8_t pending_mode=interface_mode;
  boot_components_t components={.oled=oled_ok,.input=input_ok,.adc=adc!=NULL,.nvs=nvs_ok,
   .wifi=wifi_ok,.ble=ble_ok,.rf=rf_ok,.web=web_ok,.web_enabled=interface_mode!=0};
@@ -333,7 +477,10 @@ static void ui_task(void *arg){
    if(bs.unique_devices)ble_index=(unsigned)filtered*bs.unique_devices/4096;
   }
   if(screen==MODE_VIEW && initialized && moved)pending_mode=(unsigned)filtered*3/4096;
-  if(b && depth){screen=stack[--depth];show_key=false;}
+  if(b && depth){
+   if(screen==LAB_PACKETS || screen==LAB_DEAUTH || screen==LAB_PMF)lab_capture_stop();
+   screen=stack[--depth];show_key=false;
+  }
   else if(s && entries && depth<8){
    stack[depth++]=screen;screen=entries[selection[screen]].target;
    if(screen==MODE_VIEW)pending_mode=interface_mode;
@@ -362,6 +509,32 @@ static void ui_task(void *arg){
   if(a && screen==RF_VIEW && depth<8){
    service_command_t cmd={.action=CMD_RF_HISTORY};
    if(service_submit(&cmd)==ESP_OK){stack[depth++]=screen;screen=RF_HISTORY_VIEW;}
+  }
+  if(a && (screen==LAB_NETWORK || screen==LAB_PORT || screen==LAB_SERVICES)){
+   service_command_t cmd={.action=screen==LAB_PORT?CMD_LAB_PORT:CMD_LAB_DISCOVER};
+   service_submit(&cmd);
+  }
+  if(s && !entries && (screen==LAB_NETWORK || screen==LAB_SERVICES) && depth<8){
+   stack[depth++]=screen;screen=LAB_RESULTS;lab_index=0;
+  }
+  if(screen==LAB_RESULTS && initialized){
+   portENTER_CRITICAL(&lock);unsigned n=lab_host_count;portEXIT_CRITICAL(&lock);
+   lab_index=n?(unsigned)filtered*n/4096:0;
+  }
+  if(s && screen==LAB_SIM){
+   service_command_t cmd={.action=CMD_LAB_SIM};service_submit(&cmd);
+  }
+  if(a && screen==LAB_BLE){
+   service_command_t cmd={.action=ble_sniffer_is_running()?CMD_BLE_STOP:CMD_BLE_START};
+   service_submit(&cmd);
+  }
+  if(a && (screen==LAB_WIFI || screen==LAB_AP_CHECK)){
+   service_command_t cmd={.action=CMD_SCAN};service_submit(&cmd);
+  }
+  if(a && (screen==LAB_PACKETS || screen==LAB_DEAUTH || screen==LAB_PMF) && wifi_ok){
+   portENTER_CRITICAL(&lock);bool active=lab_capture.active;portEXIT_CRITICAL(&lock);
+   if(active)lab_capture_stop();
+   else if(lab_capture_start()!=ESP_OK)log_event("LAB_CAPTURE_FAILED");
   }
   if(a && screen==NETWORK_VIEW){
    service_command_t cmd={.action=CMD_GATEWAY};service_submit(&cmd);
@@ -429,6 +602,75 @@ static void ui_task(void *arg){
       snprintf(line,sizeof(line),"RSSI %d",dev.last_rssi);display_text(5,38,line,false);
       dev.name[sizeof(dev.name)-1]=0;display_text(5,48,dev.name,false);
      }
+    }else if(screen==LAB_NETWORK || screen==LAB_PORT){
+     portENTER_CRITICAL(&lock);char report[sizeof(lab_report)];memcpy(report,lab_report,sizeof(report));portEXIT_CRITICAL(&lock);
+     display_text(5,28,screen==LAB_NETWORK?"MDNS + SSDP":"GATEWAY TCP CHECK",false);
+     display_text(5,38,screen==LAB_NETWORK?"ACTION: SCAN SEL: LIST":"ACTION: START",false);
+     char kind[32]={0};int result=0;
+     if(sscanf(report,"type=%31s result=%d",kind,&result)==2){
+      snprintf(line,sizeof(line),screen==LAB_PORT?"MASK %d":"LAST %d",result);
+      display_text(5,48,line,false);
+     }
+    }else if(screen==LAB_SERVICES){
+     display_text(5,28,"ACTION: DISCOVER",false);
+     display_text(5,38,"SELECT: LIST",false);
+     portENTER_CRITICAL(&lock);unsigned count=lab_host_count;portEXIT_CRITICAL(&lock);
+     snprintf(line,sizeof(line),"RESULTS %u",count);display_text(5,48,line,false);
+    }else if(screen==LAB_RESULTS){
+     portENTER_CRITICAL(&lock);
+     unsigned count=lab_host_count;bool busy=lab_discovering;
+     lab_host_t host={0};if(lab_index<count)host=lab_hosts[lab_index];
+     portEXIT_CRITICAL(&lock);
+     if(busy)display_text(5,28,"DISCOVERING",false);
+     else if(!count)display_text(5,28,"NO RESULTS",false);
+     else{
+      snprintf(line,sizeof(line),"%u/%u %s",lab_index+1,count,host.ip);display_text(5,28,line,false);
+      display_text(5,38,host.service,false);
+      snprintf(line,sizeof(line),"PORT %u",host.port);display_text(5,48,line,false);
+     }
+    }else if(screen==LAB_PACKETS || screen==LAB_DEAUTH || screen==LAB_PMF){
+     portENTER_CRITICAL(&lock);lab_capture_t cap=lab_capture;portEXIT_CRITICAL(&lock);
+     display_text(5,28,cap.active?"CAPTURE ON":"CAPTURE OFF",false);
+     if(screen==LAB_DEAUTH)
+      snprintf(line,sizeof(line),"DEAUTH %u DIS %u",cap.deauth,cap.disassoc);
+     else if(screen==LAB_PMF)
+      snprintf(line,sizeof(line),"CAP %u REQ %u",cap.pmf_capable,cap.pmf_required);
+     else snprintf(line,sizeof(line),"MGMT %u",cap.management);
+     display_text(5,38,line,false);
+     display_text(5,48,"ACTION: TOGGLE",false);
+    }else if(screen==LAB_WIFI || screen==LAB_AP_CHECK){
+     portENTER_CRITICAL(&lock);
+     unsigned total=scan.count,open=0,duplicates=0;
+     for(unsigned i=0;i<total;i++){
+      if(scan.records[i].authmode==WIFI_AUTH_OPEN)open++;
+      for(unsigned j=0;j<i;j++)
+       if(scan.records[i].ssid[0] && !strncmp((const char *)scan.records[i].ssid,
+          (const char *)scan.records[j].ssid,32))duplicates++;
+     }
+     portEXIT_CRITICAL(&lock);
+     snprintf(line,sizeof(line),"APS %u OPEN %u",total,open);display_text(5,28,line,false);
+     if(screen==LAB_AP_CHECK){
+      snprintf(line,sizeof(line),"REPEATED SSID %u",duplicates);display_text(5,38,line,false);
+     }else if(screen==LAB_DEAUTH)display_text(5,38,"NO FRAME CAPTURE",false);
+     else if(screen==LAB_PMF)display_text(5,38,"PMF NOT MEASURED",false);
+     else display_text(5,38,"PASSIVE SCAN ONLY",false);
+     display_text(5,48,"ACTION: RESCAN",false);
+    }else if(screen==LAB_BLE){
+     ble_sniffer_stats_t bs={0};ble_sniffer_get_stats(&bs);
+     snprintf(line,sizeof(line),"DEV %u",bs.unique_devices);display_text(5,28,line,false);
+     display_text(5,38,"ACTION: ON/OFF",false);
+    }else if(screen==LAB_SIM){
+     display_text(5,28,"LOCAL EVENT ONLY",false);
+     display_text(5,38,"SELECT: RECORD",false);
+    }else if(screen==LAB_REPORT){
+     char report[sizeof(lab_report)];
+     portENTER_CRITICAL(&lock);memcpy(report,lab_report,sizeof(report));portEXIT_CRITICAL(&lock);
+     char kind[32]={0};int result=0;long long uptime=0;
+     if(sscanf(report,"type=%31s result=%d uptime_s=%lld",kind,&result,&uptime)==3){
+      display_text(5,28,kind,false);
+      snprintf(line,sizeof(line),"RESULT %d",result);display_text(5,38,line,false);
+      snprintf(line,sizeof(line),"UP %lld S",uptime);display_text(5,48,line,false);
+     }else display_text(5,28,"NO AUDIT YET",false);
     }else if(screen==RF_CONFIRM){
      display_text(5,28,"SEND TEST PACKET?",false);
      display_text(5,40,"SELECT TO CONFIRM",false);
@@ -480,9 +722,20 @@ static void ui_task(void *arg){
     }else if(screen==BOOT_VIEW){
      display_text(5,32,settings_snapshot().boot_bios?"BIOS":"OFF",true);
      display_text(5,44,"SELECT TO TOGGLE",false);
+    }else if(screen==AP_VIEW){
+     access_point_info_t ap;access_point_snapshot(&ap);
+     display_text(5,28,ap.ssid[0]?ap.ssid:"AP OFF",false);
+     display_text(5,38,ap.ip[0]?ap.ip:"NO IP",false);
+     snprintf(line,sizeof(line),"AP %s DHCP %s",ap.active?"ON":"OFF",ap.dhcp?"ON":"OFF");
+     display_text(5,48,line,false);
     }else if(screen==KEY_VIEW){
-     if(show_key){char part[13];memcpy(part,admin_token,12);part[12]=0;
-      display_text(5,30,part,false);display_text(5,40,admin_token+12,false);}
+     if(show_key){
+      size_t len=strlen(admin_token);
+      if(!len)display_text(5,32,"WEB KEY OFF",false);
+      else if(len<=18)display_text(5,32,admin_token,false);
+      else {char part[13];memcpy(part,admin_token,12);part[12]=0;
+       display_text(5,30,part,false);display_text(5,40,admin_token+12,false);}
+     }
      else display_text(5,32,"ACTION: SHOW KEY",false);
     }
    }
@@ -535,6 +788,12 @@ void app_main(void){
  }else ESP_LOGI(tag,"Administrative HTTP server disabled");
  ESP_LOGI(tag,"OLED %d NVS %d ADC %d WiFi %d",oled_ok,nvs_ok,adc!=NULL,wifi_ok);
  storage_probe();
+ if(storage_ready()){
+  char saved[sizeof(lab_report)]={0};size_t n=0;
+  if(storage_read(STORAGE_DIAGNOSTIC,"lab_latest",saved,sizeof(saved)-1,&n)==ESP_OK && n>0 && n<sizeof(saved)){
+   saved[n]=0;memcpy(lab_report,saved,n+1);
+  }
+ }
  log_event("BOOT");
  if(wifi_ok && mdns_init()==ESP_OK)mdns_hostname_set("esp32-rf-monitor");
  commands=xQueueCreate(8,sizeof(service_command_t));

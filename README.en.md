@@ -94,8 +94,8 @@ action. Toggle the BIOS under SETTINGS > DISPLAY.
 ### Administrative web interface
 
 In OLED + Web, open SETTINGS > WEB KEY and press ACTION. Join the
-`RF-MON-XXXX` AP with the displayed key. Open `http://192.168.4.1` and enter
-the same key in the token field. It changes at each boot and authenticates
+AP shown under SETTINGS > ACCESS POINT with the displayed key. Open `http://192.168.4.1` and enter
+the same key in the token field. In production it changes at each boot and authenticates
 the API via `X-Admin-Token`. HTTP runs on the local WPA2 network without TLS.
 Do not expose the service to the internet.
 
@@ -109,6 +109,20 @@ prevents overlapping scans. The web interface can request a STA connection
 with operator-supplied credentials. mDNS/SSDP discovery and a gateway TCP
 test are diagnostic actions. NimBLE runs passive scanning and keeps a bounded
 device list. Advertisement identification is heuristic.
+
+### Pentest Lab and diagnostics
+
+The OLED **PENTEST LAB** menu provides mDNS/SSDP discovery, gateway-limited
+TCP checks, Wi-Fi advertisement analysis, passive management-frame and PMF
+counters, BLE scanning, and local reports. ACTION runs discovery and SELECT
+opens its result list. The lab exposes no web routes and excludes offensive
+modules from the reference project.
+
+The 115200-baud serial output reports `diagnostics` every 30 seconds. In the
+hardware capture, Wi-Fi found 9 APs in two successful scans and BLE observed
+3 devices and 7 packets. The nRF24L01 failed RF_CH register readback and
+remained unavailable. The physical cause needs verification. See
+[Radio diagnostics](docs/RADIO_DIAGNOSTICS.md) and [Pentest Lab](docs/PENTEST_LAB.md).
 
 ### Local RF
 
@@ -304,9 +318,10 @@ The [ESP-IDF build](https://github.com/LucasAll-dev/ESP32-RF-Monitor/actions/wor
 workflow compiles and runs `idf.py size` on pushes to main, pull requests
 and manual dispatch. The badge displays the result reported by GitHub.
 
-Physical SPIFFS tests ran on the source integrated firmware. The migration
-did not flash the new distribution. Physical validation of the new Wi-Fi
-adapter, OLED, RF and recovery remains pending. Long-running rotation,
+The current application was flashed to the ESP32 and its hash verified.
+Serial output confirmed Wi-Fi, BLE and SPIFFS initialization, including the
+persistence test. The nRF24L01 failed SPI verification. Physical menu
+navigation and recovery still require operator testing. Long-running rotation,
 concurrency, full-flash and power-loss tests are also pending.
 See [TESTS](docs/TESTS.md).
 
@@ -334,7 +349,8 @@ This version includes no device photographs.
 ## Roadmap and limitations
 
 - [x] OLED, BIOS and physical controls
-- [x] Wi-Fi, BLE and RF monitoring
+- [x] Wi-Fi and BLE monitoring
+- [ ] Validate the nRF24L01 on hardware
 - [x] Administrative web, NVS and SPIFFS
 - [x] Latest local RF summary on OLED
 - [ ] Physically validate the current distribution and SH1106

@@ -5,12 +5,14 @@
 #include <string.h>
 #include <stdlib.h>
 
-static char secret[25];
+static char secret[65];
 static monitor_status_fn status_fn;
 static bool authorized(httpd_req_t *r){
- char token[32]={0};
- if(httpd_req_get_hdr_value_str(r,"X-Admin-Token",token,sizeof(token))!=ESP_OK || strlen(token)!=24)return false;
- unsigned diff=0;for(unsigned i=0;i<24;i++)diff|=(unsigned char)(token[i]^secret[i]);
+ char token[sizeof(secret)]={0};
+ if(httpd_req_get_hdr_value_str(r,"X-Admin-Token",token,sizeof(token))!=ESP_OK)return false;
+ size_t length=strlen(secret);
+ if(!length || strlen(token)!=length)return false;
+ unsigned diff=0;for(size_t i=0;i<length;i++)diff|=(unsigned char)(token[i]^secret[i]);
  return diff==0;
 }
 static esp_err_t deny(httpd_req_t *r){
@@ -67,7 +69,7 @@ static esp_err_t home_get(httpd_req_t *r){
  httpd_resp_set_type(r,"text/html");
  return httpd_resp_send(r,
  "<!doctype html><meta charset=utf-8><title>ESP32-RF-Monitor</title>"
- "<h1>ESP32-RF-Monitor</h1><input id=t type=password placeholder='OLED token'>"
+ "<h1>ESP32-RF-Monitor</h1><input id=t type=password placeholder='Admin password'>"
  "<button onclick='refreshData()'>Status</button><p>"
  "<button onclick=\"cmd('scan')\">Wi-Fi scan</button>"
  "<button onclick=\"cmd('ble_start')\">BLE start</button>"
@@ -87,9 +89,9 @@ static esp_err_t home_get(httpd_req_t *r){
  HTTPD_RESP_USE_STRLEN);
 }
 esp_err_t monitor_web_start(const char *token,monitor_status_fn callback){
- if(!token || strlen(token)!=24)return ESP_ERR_INVALID_ARG;
- memcpy(secret,token,25);status_fn=callback;
- httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.stack_size=8192;httpd_handle_t server=NULL;
+ if(!token || !*token || strlen(token)>=sizeof(secret))return ESP_ERR_INVALID_ARG;
+ memset(secret,0,sizeof(secret));memcpy(secret,token,strlen(token));status_fn=callback;
+ httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();cfg.stack_size=8192;cfg.server_port=80;httpd_handle_t server=NULL;
  esp_err_t e=httpd_start(&server,&cfg);if(e!=ESP_OK)return e;
  httpd_uri_t routes[]={
   {.uri="/",.method=HTTP_GET,.handler=home_get},

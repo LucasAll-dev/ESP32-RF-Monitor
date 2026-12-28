@@ -93,8 +93,8 @@ contextual. Em SETTINGS > DISPLAY é possível alternar a BIOS.
 ### Web administrativa
 
 Em OLED + Web, abra SETTINGS > WEB KEY e pressione ACTION. Conecte-se ao
-AP `RF-MON-XXXX` com a chave exibida. Abra `http://192.168.4.1` e informe
-a mesma chave no campo de token. Ela muda a cada boot e autentica a API
+AP exibido em SETTINGS > ACCESS POINT com a chave exibida. Abra `http://192.168.4.1` e informe
+a mesma chave no campo de token. Em produção ela muda a cada boot e autentica a API
 no cabeçalho `X-Admin-Token`. HTTP opera na rede WPA2 local, sem TLS.
 Não exponha o serviço à internet.
 
@@ -108,6 +108,21 @@ sobreposição de scans. A web permite solicitar conexão STA com credenciais
 fornecidas pelo operador. A descoberta mDNS/SSDP e o teste TCP do gateway
 são ações diagnósticas. O NimBLE executa scan passivo e mantém uma lista
 limitada. Identificações por anúncios são heurísticas.
+
+### Pentest Lab e diagnósticos
+
+O menu OLED **PENTEST LAB** reúne descoberta mDNS/SSDP, verificação TCP limitada
+ao gateway, análise de anúncios Wi-Fi, contadores passivos de quadros de
+gerenciamento e PMF, scanner BLE e relatórios locais. ACTION executa a consulta
+e SELECT abre a lista de resultados de descoberta. O laboratório não expõe
+rotas web nem inclui os módulos ofensivos da referência.
+
+A serial a 115200 emite telemetria com a tag `diagnostics` a cada 30 segundos.
+Na captura de hardware, o Wi-Fi encontrou 9 APs em duas varreduras sem falhas.
+O BLE observou 3 dispositivos e 7 pacotes. O nRF24L01 falhou na confirmação
+do registrador RF_CH e permaneceu indisponível. A causa física precisa de
+verificação. Consulte [Diagnósticos dos rádios](docs/RADIO_DIAGNOSTICS.md) e
+[Pentest Lab](docs/PENTEST_LAB.md).
 
 ### RF local
 
@@ -304,10 +319,12 @@ O workflow [ESP-IDF build](https://github.com/LucasAll-dev/ESP32-RF-Monitor/acti
 compila e executa `idf.py size` em pushes para main, pull requests e
 acionamento manual. O resultado exibido no badge é fornecido pelo GitHub.
 
-Os testes físicos de SPIFFS foram feitos no firmware integrado de origem.
-A migração não gravou a nova distribuição. Validação física do novo
-adaptador Wi-Fi, OLED, RF e recuperação continua pendente. Também faltam
-testes prolongados de rotação, concorrência, flash cheia e perda de energia.
+A aplicação atual foi gravada no ESP32 e o hash foi verificado. A serial
+confirmou inicialização de Wi-Fi, BLE e SPIFFS, incluindo o teste de
+persistência. O nRF24L01 não passou na verificação SPI. A navegação física
+dos menus e a recuperação continuam pendentes de teste pelo operador.
+Também faltam testes prolongados de rotação, concorrência, flash cheia e
+perda de energia.
 Consulte [TESTS](docs/TESTS.md).
 
 <a name="repository"></a>
@@ -334,7 +351,8 @@ Nenhuma fotografia do dispositivo é apresentada nesta versão.
 ## Roadmap e limitações
 
 - [x] OLED, BIOS e controles físicos
-- [x] Monitoramento Wi-Fi, BLE e RF
+- [x] Monitoramento Wi-Fi e BLE
+- [ ] Validar o nRF24L01 em hardware
 - [x] Web administrativa, NVS e SPIFFS
 - [x] Último resumo RF local no OLED
 - [ ] Validar fisicamente a distribuição atual e o SH1106
